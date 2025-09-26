@@ -11,7 +11,7 @@ import torch
 import torch.nn.init
 from torch import Tensor, nn
 
-from dinov3.layers import LayerScale, Mlp, PatchEmbed, RMSNorm, RopePositionEmbedding, SelfAttentionBlock, SwiGLUFFN
+from dinov3.layers import LayerScale, Mlp, PatchEmbed, RMSNorm, RopePositionEmbedding, SelfAttentionBlock, SwiGLUFFN, TokenPooling, TokenLearner
 from dinov3.utils import named_apply
 
 logger = logging.getLogger("dinov3")
@@ -82,7 +82,13 @@ class DinoVisionTransformer(nn.Module):
         mask_k_bias: bool = False,
         untie_cls_and_patch_norms: bool = False,
         untie_global_and_local_cls_norm: bool = False,
-        device: Any | None = None,
+        device: Any | None = None, 
+        use_token_pooling: bool = False,
+        pooling_method: str = "kmeans",
+        pooling_K: int = 64,
+        pooling_iters: int = 5,
+        use_token_learner: bool = False,
+        token_learner_num_tokens: int = 8,
         **ignored_kwargs,
     ):
         super().__init__()
@@ -174,6 +180,34 @@ class DinoVisionTransformer(nn.Module):
             self.local_cls_norm = None
         self.head = nn.Identity()
         self.mask_token = nn.Parameter(torch.empty(1, embed_dim, device=device))
+        
+        self.use_token_pooling = use_token_pooling
+        self.use_token_learner = use_token_learner
+
+        if self.use_token_pooling and self.use_token_learner:
+            raise ValueError("Cannot use both token pooling and token learner at the same time")
+
+        if self.use_token_pooling:
+            logger.info(f"Using token pooling with method={pooling_method}, K={pooling_K}, iters={pooling_iters}")
+            self.token_pooling = TokenPooling(
+                method=pooling_method,
+                n_storage_tokens=n_storage_tokens,
+                K=pooling_K,
+                iters=pooling_iters,
+            )
+        else:
+            self.token_pooling = None
+            logger.info("Not using token pooling")
+            
+        if self.use_token_learner:
+            logger.info(f"Using token learner with num_tokens={token_learner_num_tokens}")
+            self.token_learner = TokenLearner(
+                in_channels=embed_dim,
+                num_tokens=token_learner_num_tokens,
+            )
+        else:
+            self.token_learner = None
+            logger.info("Not using token learner")
 
     def init_weights(self):
         self.rope_embed._init_weights()
@@ -229,6 +263,29 @@ class DinoVisionTransformer(nn.Module):
                 rope_sincos = [None for r in rope]
             x = blk(x, rope_sincos)
         all_x = x
+
+        if self.token_learner is not None:
+            new_all_x = []
+            for idx_entry, x_entry in enumerate(all_x):
+                # x_entry: (B, 1 + n_storage + H*W, C)
+                B, L, C = x_entry.shape
+                num_special = 1 + self.n_storage_tokens
+                special = x_entry[:, :num_special, :]                       # (B, num_special, C)
+                patch_tokens = x_entry[:, num_special:, :]                  # (B, H*W, C)
+
+                # reshape patch tokens back to grid using previously computed rope sizes
+                H, W = rope[idx_entry]   # rope list elements are (H, W)
+                assert patch_tokens.shape[1] == H * W, f"patch len mismatch: {patch_tokens.shape[1]} vs {H}*{W}"
+                patch_grid = patch_tokens.view(B, H, W, C)                 # (B, H, W, C)
+
+                # apply token learner
+                pooled = self.token_learner(patch_grid, masks=None)        # (B, S, C)
+
+                # concat back: special tokens + pooled tokens
+                x_repl = torch.cat([special, pooled], dim=1)              # (B, num_special + S, C)
+                new_all_x.append(x_repl)
+            all_x = new_all_x
+        
         output = []
         for idx, (x, masks) in enumerate(zip(all_x, masks_list)):
             if self.untie_cls_and_patch_norms or self.untie_global_and_local_cls_norm:
@@ -320,6 +377,10 @@ class DinoVisionTransformer(nn.Module):
     def forward(self, *args, is_training: bool = False, **kwargs) -> List[Dict[str, Tensor]] | Tensor:
         ret = self.forward_features(*args, **kwargs)
         if is_training:
+            if self.use_token_pooling:
+                all_tokens = torch.cat([ret["x_norm_clstoken"].unsqueeze(1), ret["x_storage_tokens"], ret["x_norm_patchtokens"]], dim=1)
+                pooled_tokens = self.token_pooling(all_tokens)
+                ret["x_pooled_tokens"] = pooled_tokens
             return ret
         else:
             return self.head(ret["x_norm_clstoken"])
